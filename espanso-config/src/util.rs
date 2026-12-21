@@ -78,9 +78,10 @@ pub fn parse_lenient<T: DeserializeOwned>(yaml: &str) -> Result<T, serde_norway:
 ///
 /// This is a deliberately conservative single forward scan. It only ever touches
 /// characters that appear *inside* a `[...]`/`{...}` collection (`depth > 0`), and
-/// only when a bare value scalar begins with one of those characters. Already-quoted
-/// scalars (`'...'` / `"..."`) and `#` comments are skipped verbatim, so they
-/// round-trip unchanged. Block-context scalars (outside any flow collection) are never
+/// only when a bare value scalar begins with one of those characters. Quoted
+/// scalars (`'...'` / `"..."`) are skipped verbatim where a scalar can start (a quote
+/// inside plain text, like the apostrophe in `won't`, is ordinary text), and `#`
+/// comments are skipped verbatim, so they round-trip unchanged. Block-context scalars (outside any flow collection) are never
 /// modified.
 #[must_use]
 pub fn lenient_flow_quote(input: &str) -> String {
@@ -209,17 +210,21 @@ pub fn lenient_flow_quote(input: &str) -> String {
 /// Whether the quote character at `chars[i]` starts a quoted scalar, as opposed to being
 /// a literal character inside a plain (unquoted) scalar such as `This won't work`.
 ///
-/// In flow context that is the case exactly when a scalar may start here
-/// (`scalar_start_pending`). In block context the quote must be the first thing on its
-/// line, or follow a `:`, `-` or `?` indicator (or a `&anchor` / `!tag` property)
-/// separated from it by whitespace.
+/// In flow context that is the case when a scalar may start here
+/// (`scalar_start_pending`), when the quote directly follows a `:` (JSON style,
+/// `{"k":"v"}`), or when it follows a `&anchor` / `!tag` property. In block context the
+/// quote must be the first thing on its line, or follow a `:`, `-` or `?` indicator or
+/// a node property, separated from it by whitespace.
 fn quote_opens_scalar(chars: &[char], i: usize, depth: i32, scalar_start_pending: bool) -> bool {
-    if depth > 0 {
-        return scalar_start_pending;
-    }
     let mut j = i;
     while j > 0 && matches!(chars[j - 1], ' ' | '\t') {
         j -= 1;
+    }
+    if depth > 0 {
+        if scalar_start_pending || (j == i && i > 0 && chars[i - 1] == ':') {
+            return true;
+        }
+        return j < i && follows_node_property(chars, j);
     }
     if j == 0 || chars[j - 1] == '\n' || chars[j - 1] == '\r' {
         return true;
@@ -228,15 +233,17 @@ fn quote_opens_scalar(chars: &[char], i: usize, depth: i32, scalar_start_pending
         // Directly attached to a preceding non-space character: part of a plain scalar.
         return false;
     }
-    if matches!(chars[j - 1], ':' | '-' | '?') {
-        return true;
-    }
-    // Preceded by a node property (`&anchor` or `!tag`)?
-    let mut k = j;
+    matches!(chars[j - 1], ':' | '-' | '?') || follows_node_property(chars, j)
+}
+
+/// Whether the whitespace-delimited token ending just before `end` is a node property
+/// (`&anchor` or `!tag`).
+fn follows_node_property(chars: &[char], end: usize) -> bool {
+    let mut k = end;
     while k > 0 && !matches!(chars[k - 1], ' ' | '\t' | '\n' | '\r') {
         k -= 1;
     }
-    matches!(chars[k], '&' | '!')
+    k < end && matches!(chars[k], '&' | '!')
 }
 
 /// Copy a `'...'` or `"..."` quoted scalar verbatim into `out`, handling `''` (single)
@@ -711,6 +718,22 @@ pub mod tests {
             "key: !!str 'a [:b] c'\n",
             "  'a [:b] c': 1\n",
         ] {
+            assert_eq!(lenient_flow_quote(input), input);
+        }
+    }
+
+    #[test]
+    fn lenient_flow_quote_json_style_value_does_not_hide_later_triggers() {
+        let input = "vars: [{name: v, params: {\"echo\":\"a, :b\"}}]\ntriggers: [:a]\n";
+        assert_eq!(
+            lenient_flow_quote(input),
+            "vars: [{name: v, params: {\"echo\":\"a, :b\"}}]\ntriggers: [':a']\n"
+        );
+    }
+
+    #[test]
+    fn lenient_flow_quote_skips_quoted_scalars_in_flow_after_colon_or_property() {
+        for input in ["{\"k\":\"a, :b\"}", "[!!str 'a, :b']", "[&a 'a, :b']"] {
             assert_eq!(lenient_flow_quote(input), input);
         }
     }
