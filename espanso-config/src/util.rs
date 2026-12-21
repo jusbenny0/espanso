@@ -240,7 +240,7 @@ fn quote_opens_scalar(chars: &[char], i: usize, depth: i32, scalar_start_pending
 /// (`&anchor` or `!tag`).
 fn follows_node_property(chars: &[char], end: usize) -> bool {
     let mut k = end;
-    while k > 0 && !matches!(chars[k - 1], ' ' | '\t' | '\n' | '\r') {
+    while k > 0 && !matches!(chars[k - 1], ' ' | '\t' | '\n' | '\r' | '[' | '{' | ',') {
         k -= 1;
     }
     k < end && matches!(chars[k], '&' | '!')
