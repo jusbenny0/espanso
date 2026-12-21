@@ -109,8 +109,10 @@ pub fn lenient_flow_quote(input: &str) -> String {
 
         let c = chars[i];
 
-        // Already-quoted scalars are copied verbatim and never re-touched.
-        if c == '\'' || c == '"' {
+        // Already-quoted scalars are copied verbatim and never re-touched. A quote
+        // character only opens a quoted scalar where a scalar can actually start;
+        // elsewhere (e.g. the apostrophe in a plain `won't`) it is ordinary text.
+        if (c == '\'' || c == '"') && quote_opens_scalar(&chars, i, depth, scalar_start_pending) {
             i = copy_quoted_scalar(&chars, i, &mut out);
             scalar_start_pending = false;
             continue;
@@ -202,6 +204,39 @@ pub fn lenient_flow_quote(input: &str) -> String {
     }
 
     out
+}
+
+/// Whether the quote character at `chars[i]` starts a quoted scalar, as opposed to being
+/// a literal character inside a plain (unquoted) scalar such as `This won't work`.
+///
+/// In flow context that is the case exactly when a scalar may start here
+/// (`scalar_start_pending`). In block context the quote must be the first thing on its
+/// line, or follow a `:`, `-` or `?` indicator (or a `&anchor` / `!tag` property)
+/// separated from it by whitespace.
+fn quote_opens_scalar(chars: &[char], i: usize, depth: i32, scalar_start_pending: bool) -> bool {
+    if depth > 0 {
+        return scalar_start_pending;
+    }
+    let mut j = i;
+    while j > 0 && matches!(chars[j - 1], ' ' | '\t') {
+        j -= 1;
+    }
+    if j == 0 || chars[j - 1] == '\n' || chars[j - 1] == '\r' {
+        return true;
+    }
+    if j == i {
+        // Directly attached to a preceding non-space character: part of a plain scalar.
+        return false;
+    }
+    if matches!(chars[j - 1], ':' | '-' | '?') {
+        return true;
+    }
+    // Preceded by a node property (`&anchor` or `!tag`)?
+    let mut k = j;
+    while k > 0 && !matches!(chars[k - 1], ' ' | '\t' | '\n' | '\r') {
+        k -= 1;
+    }
+    matches!(chars[k], '&' | '!')
 }
 
 /// Copy a `'...'` or `"..."` quoted scalar verbatim into `out`, handling `''` (single)
@@ -633,6 +668,49 @@ pub mod tests {
     #[test]
     fn lenient_flow_quote_leaves_quoted_scalars_untouched() {
         for input in ["[':->']", "[\":->\"]", "['hello', \"john\"]"] {
+            assert_eq!(lenient_flow_quote(input), input);
+        }
+    }
+
+    #[test]
+    fn parse_lenient_ignores_apostrophe_in_plain_block_scalar() {
+        // Regression for #2807: the apostrophe in a plain `label` must not be treated as
+        // the start of a quoted scalar that swallows the following triggers.
+        let yaml = "matches:\n  - triggers: [:a1, :a2]\n    label: This won't work\n    replace: x\n  - triggers: [:b1, :b2]\n    label: plain\n    replace: y\n";
+        let parsed: serde_norway::Value = parse_lenient(yaml).unwrap();
+        let m = &parsed["matches"];
+        assert_eq!(m[0]["triggers"][0], ":a1");
+        assert_eq!(m[0]["label"], "This won't work");
+        assert_eq!(m[1]["triggers"][0], ":b1");
+        assert_eq!(m[1]["triggers"][1], ":b2");
+    }
+
+    #[test]
+    fn parse_lenient_ignores_double_quote_in_plain_block_scalar() {
+        let yaml = "matches:\n  - triggers: [:a]\n    label: say \"hi\"\n    replace: x\n  - triggers: [:b]\n    replace: y\n";
+        let parsed: serde_norway::Value = parse_lenient(yaml).unwrap();
+        assert_eq!(parsed["matches"][0]["label"], "say \"hi\"");
+        assert_eq!(parsed["matches"][1]["triggers"][0], ":b");
+    }
+
+    #[test]
+    fn parse_lenient_ignores_apostrophe_in_plain_flow_scalar() {
+        let parsed: serde_norway::Value = parse_lenient("triggers: [it's, :x]").unwrap();
+        assert_eq!(parsed["triggers"][0], "it's");
+        assert_eq!(parsed["triggers"][1], ":x");
+    }
+
+    #[test]
+    fn lenient_flow_quote_still_skips_quoted_scalars_after_indicators() {
+        // Quotes that really open a scalar (after `:`, `-`, an anchor or a tag) must still
+        // be copied verbatim, including flow-looking content inside them.
+        for input in [
+            "key: 'a [:b] c'\n",
+            "- \"a [:b] c\"\n",
+            "key: &anc 'a [:b] c'\n",
+            "key: !!str 'a [:b] c'\n",
+            "  'a [:b] c': 1\n",
+        ] {
             assert_eq!(lenient_flow_quote(input), input);
         }
     }
